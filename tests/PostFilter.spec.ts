@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { chromium } from "patchright";
 import { PostFilter } from "../PostFilter.js";
 
-test("visits unique post URLs on a profile without a main landmark", async () => {
+test("visits unique post URLs on a profile with a strict script policy", async () => {
   const browser = await chromium.launch({
     headless: true,
     executablePath: process.env.TEST_CHROMIUM_PATH,
@@ -18,14 +18,15 @@ test("visits unique post URLs on a profile without a main landmark", async () =>
 
     const pages = new Map([
       ["/profile/", `
-        <div>
+        <script src="/profile.js" defer></script>
+        <template id="post-grid">
           <a href="/accounts/edit/">Edit profile</a>
           <a href="/p/undated/">Undated post</a>
           <a href="/stories/profile/">Stories</a>
           <a href="https://instagram.test/reel/yesterday?source=grid">Yesterday's reel</a>
           <a href="/reel/yesterday/?source=preview">Preview of the same reel</a>
           <a href="https://example.test/p/unrelated/">External link</a>
-        </div>
+        </template>
       `],
       ["/p/undated/", "<main><article>Post with no timestamp</article></main>"],
       ["/reel/yesterday/", `
@@ -35,6 +36,17 @@ test("visits unique post URLs on a profile without a main landmark", async () =>
     const visited: string[] = [];
     await page.route("**/*", async (route) => {
       const url = new URL(route.request().url());
+      if (url.href === new URL("/profile.js", profileURL).href) {
+        await route.fulfill({
+          contentType: "application/javascript",
+          body: `setTimeout(() => {
+            const grid = document.querySelector("#post-grid");
+            grid.replaceWith(grid.content);
+          }, 600);`,
+        });
+        return;
+      }
+
       if (!route.request().isNavigationRequest()) {
         await route.abort();
         return;
@@ -50,6 +62,7 @@ test("visits unique post URLs on a profile without a main landmark", async () =>
       await route.fulfill({
         status: html ? 200 : 404,
         contentType: "text/html",
+        headers: { "Content-Security-Policy": "script-src 'self'" },
         body: html ?? "",
       });
     });

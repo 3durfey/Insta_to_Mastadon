@@ -2,6 +2,7 @@ import type { Page } from "patchright";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { DateCompare } from "./DateCompare.js";
 import { addToMastadon } from "./MastadonAPI.js";
 
@@ -22,10 +23,12 @@ export async function PostFilter(
       throw new Error(`Profile request returned HTTP ${status}`);
     }
 
-    const links = await page.waitForFunction(
-      ({ origin, pathname }) => {
+    // Poll from Node so the page's script policy can stay in effect.
+    const deadline = Date.now() + 10_000;
+    do {
+      postURLs = await page.evaluate(({ origin, pathname }) => {
         if (location.origin !== origin || location.pathname.replace(/\/$/, "") !== pathname) {
-          return null;
+          return [];
         }
 
         const main = document.querySelector('main, [role="main"]');
@@ -36,15 +39,17 @@ export async function PostFilter(
             urls.add(origin + anchor.pathname.replace(/\/?$/, "/"));
           }
         }
-        return urls.size > 0 ? [...urls] : null;
-      },
-      { origin: profile.origin, pathname: profilePath },
-      { polling: 250, timeout: 10_000 },
-    );
-    try {
-      postURLs = (await links.jsonValue()) ?? [];
-    } finally {
-      await links.dispose();
+        return [...urls];
+      }, { origin: profile.origin, pathname: profilePath });
+
+      if (postURLs.length > 0) {
+        break;
+      }
+      await delay(250);
+    } while (Date.now() < deadline);
+
+    if (postURLs.length === 0) {
+      throw new Error("No post links appeared within 10 seconds");
     }
   } catch (error) {
     const loaded = new URL(page.url());
