@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { chromium } from "patchright";
 import { PostFilter } from "../PostFilter.js";
 
-test("visits only unique post links and continues past a missing timestamp", async () => {
+test("visits unique post URLs on a profile without a main landmark", async () => {
   const browser = await chromium.launch({
     headless: true,
     executablePath: process.env.TEST_CHROMIUM_PATH,
@@ -18,13 +18,14 @@ test("visits only unique post links and continues past a missing timestamp", asy
 
     const pages = new Map([
       ["/profile/", `
-        <main>
+        <div>
           <a href="/accounts/edit/">Edit profile</a>
           <a href="/p/undated/">Undated post</a>
           <a href="/stories/profile/">Stories</a>
-          <a href="/reel/yesterday/?source=grid">Yesterday's reel</a>
+          <a href="https://instagram.test/reel/yesterday?source=grid">Yesterday's reel</a>
           <a href="/reel/yesterday/?source=preview">Preview of the same reel</a>
-        </main>
+          <a href="https://example.test/p/unrelated/">External link</a>
+        </div>
       `],
       ["/p/undated/", "<main><article>Post with no timestamp</article></main>"],
       ["/reel/yesterday/", `
@@ -34,12 +35,17 @@ test("visits only unique post links and continues past a missing timestamp", asy
     const visited: string[] = [];
     await page.route("**/*", async (route) => {
       const url = new URL(route.request().url());
-      if (url.origin !== new URL(profileURL).origin || !route.request().isNavigationRequest()) {
+      if (!route.request().isNavigationRequest()) {
         await route.abort();
         return;
       }
 
       visited.push(url.pathname + url.search);
+      if (url.origin !== new URL(profileURL).origin) {
+        await route.abort();
+        return;
+      }
+
       const html = pages.get(url.pathname);
       await route.fulfill({
         status: html ? 200 : 404,

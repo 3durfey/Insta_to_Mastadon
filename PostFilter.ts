@@ -11,25 +11,50 @@ export async function PostFilter(
   postURL: string,
   publish = addToMastadon,
 ): Promise<void> {
-  let links: string[];
+  const profile = new URL(postURL);
+  const profilePath = profile.pathname.replace(/\/$/, "");
+  let status: number | undefined;
+  let postURLs: string[];
   try {
-    await page.goto(postURL, { waitUntil: "domcontentloaded" });
-    const postLinks = page
-      .getByRole("main")
-      .locator('a[href^="/p/"], a[href^="/reel/"], a[href^="/reels/"]');
-    await postLinks.first().waitFor({ state: "attached", timeout: 10_000 });
-    links = await postLinks.evaluateAll((anchors) =>
-      anchors.map((anchor) => (anchor as HTMLAnchorElement).href),
+    const response = await page.goto(postURL, { waitUntil: "domcontentloaded" });
+    status = response?.status();
+    if (status !== undefined && status >= 400) {
+      throw new Error(`Profile request returned HTTP ${status}`);
+    }
+
+    const links = await page.waitForFunction(
+      ({ origin, pathname }) => {
+        if (location.origin !== origin || location.pathname.replace(/\/$/, "") !== pathname) {
+          return null;
+        }
+
+        const main = document.querySelector('main, [role="main"]');
+        const anchors = (main ?? document).querySelectorAll<HTMLAnchorElement>("a[href]");
+        const urls = new Set<string>();
+        for (const anchor of anchors) {
+          if (anchor.origin === origin && /^\/(?:p|reels?)\/[\w-]+\/?$/.test(anchor.pathname)) {
+            urls.add(origin + anchor.pathname.replace(/\/?$/, "/"));
+          }
+        }
+        return urls.size > 0 ? [...urls] : null;
+      },
+      { origin: profile.origin, pathname: profilePath },
+      { polling: 250, timeout: 10_000 },
     );
+    try {
+      postURLs = (await links.jsonValue()) ?? [];
+    } finally {
+      await links.dispose();
+    }
   } catch (error) {
-    console.log("Could not load Instagram post links:", postURL, error);
+    const loaded = new URL(page.url());
+    console.log("Could not load Instagram post links:", postURL, {
+      loadedURL: loaded.protocol.startsWith("http") ? loaded.origin + loaded.pathname : loaded.protocol,
+      status,
+      reason: error instanceof Error ? error.message : String(error),
+    });
     return;
   }
-
-  const postURLs = new Set(links.map((link) => {
-    const url = new URL(link);
-    return url.origin + url.pathname;
-  }));
 
   for (const url of postURLs) {
     try {
