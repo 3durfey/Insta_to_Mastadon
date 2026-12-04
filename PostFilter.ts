@@ -1,77 +1,58 @@
-/**
- * Filters Instagram posts by publication date and publishes matching posts to Mastodon.
- *
- * This function performs the following steps:
- * 1. Loops through a range of Instagram posts on a specified page.
- * 2. Clicks on each post to view its details.
- * 3. Checks whether a <time> element is present in the post.
- *    (Due to the difficulty of scraping Instagram, this implementation loops through all <a> tags starting at index 6.
- *    This accounts for extra links in a user's profile, such as bio links, which may appear before actual posts.)
- * 4. If the <time> element contains a valid `datetime` attribute (it must then be a post), and it passes the `DateCompare` check:
- *    - Takes a screenshot of the post.
- *    - Saves it as a PNG file.
- *    - Uploads it to Mastodon via `addToMastadon`.
- *    - Waits briefly, then deletes the screenshot file.
- * 5. Returns to the original post feed to continue processing the next post.
- *
- * @param {import('@playwright/test').Page} page - The Playwright page instance.
- * @param {string} postURL - The URL of the Instagram feed or profile from which to filter posts.
- *
- * @returns {Promise<void>} A promise that resolves when all posts have been processed.
- *
- * @throws {Error} May throw if any issues occur during element selection, navigation, or file handling.
- */
+import type { Page } from "patchright";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DateCompare } from "./DateCompare.js";
 import { addToMastadon } from "./MastadonAPI.js";
-import { unlink } from "fs/promises";
 
-// @ts-ignore
-async function newPage(page, postURL, isPost) {
-  if (isPost) {
-    const exitButton = await page.locator('[aria-label="Close"]');
-    await exitButton.click();
-  } else {
-    await page.goto(postURL);
+/** Reposts yesterday's posts from the links loaded on an Instagram profile. */
+export async function PostFilter(
+  page: Page,
+  postURL: string,
+  publish = addToMastadon,
+): Promise<void> {
+  let links: string[];
+  try {
+    await page.goto(postURL, { waitUntil: "domcontentloaded" });
+    const postLinks = page
+      .getByRole("main")
+      .locator('a[href^="/p/"], a[href^="/reel/"], a[href^="/reels/"]');
+    await postLinks.first().waitFor({ state: "attached", timeout: 10_000 });
+    links = await postLinks.evaluateAll((anchors) =>
+      anchors.map((anchor) => (anchor as HTMLAnchorElement).href),
+    );
+  } catch (error) {
+    console.log("Could not load Instagram post links:", postURL, error);
+    return;
   }
-}
 
-// @ts-ignore
-async function checkDate(page, isPost, linkNum) {
-  const timeElement = page.locator("time");
-  if ((await timeElement.count()) > 0) {
-    isPost = true;
-    const datetimeAttr: string = await timeElement.getAttribute("datetime");
-    if (DateCompare(datetimeAttr)) {
-      await page.screenshot({ path: `${linkNum}.png` });
-      addToMastadon(`${linkNum}.png`, "");
-      await unlink(`${linkNum}.png`);
-    }
-  } else {
-    isPost = false;
-  }
-  return isPost;
-}
+  const postURLs = new Set(links.map((link) => {
+    const url = new URL(link);
+    return url.origin + url.pathname;
+  }));
 
-// @ts-ignore
-async function nextLink(page, linkNum) {
-  const main = page.getByRole("main").locator("a").nth(linkNum);
-  await main.click();
-}
-
-// @ts-ignore
-export async function PostFilter(page, postURL) {
-  let isPost: boolean = false;
-  for (let x = 6; x < 50; ++x) {
+  for (const url of postURLs) {
     try {
-      await newPage(page, postURL, isPost);
-      await page.waitForTimeout(5000);
-      console.log("test1")
-      await nextLink(page, x);
-      await page.waitForTimeout(5000);
-      console.log("test")
-      isPost = await checkDate(page, isPost, x);
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      const datetime = await page
+        .getByRole("main")
+        .locator("time[datetime]")
+        .first()
+        .getAttribute("datetime", { timeout: 10_000 });
+      if (!datetime || !DateCompare(datetime)) {
+        continue;
+      }
+
+      const directory = await mkdtemp(join(tmpdir(), "insta-to-mastodon-"));
+      try {
+        const imagePath = join(directory, "post.png");
+        await page.screenshot({ path: imagePath });
+        await publish(imagePath, "");
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     } catch (error) {
-      console.log("PostFilter error: ", error);
+      console.log("Could not process Instagram post:", url, error);
     }
   }
 }
